@@ -1,0 +1,832 @@
+From 6088c2bacdcfd372da85ce6448b24a3f7a1257ba Mon Sep 17 00:00:00 2001
+From: tomk134 <350104544+tomk134@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 11:27:02 -0500
+Subject: [PATCH 2/2] feat(gpu): switch raw reflections on and off while
+ playing
+
+With LARP_RR_RAW=1 at the start, F12 or the F10 row "Raw reflections" (rr_raw, on by default, saved) switches them at the game's next frame. Without it F12 does nothing.
+
+- The full trace size stays in both states: the game makes its buffers for it once. The screen-or-trace choice, the filter passes and the game's own history follow the switch, as in larp-more-better's hooked route. No code is written while the game runs.
+- Fixes the filter patch: it changed the flags the game tests a few instructions later, so a buffer was made again at every frame reset. The patch is gone.
+- The guide textures get a high residency priority, so they are the last to leave the card when its memory is short (idea from #5231).
+
+---
+ README.md                                    |   2 +-
+ apps/larp/src/evidence/settings.rs           |   1 +
+ crates/larp-game/src/settings.rs             |  15 ++
+ crates/larp-gpu/src/dlss.rs                  |   5 +-
+ crates/larp-gpu/src/draw.rs                  |  11 +-
+ crates/larp-gpu/src/overlay/advisor.rs       |  28 ++-
+ crates/larp-gpu/src/rr.rs                    |   2 +-
+ crates/larp-gpu/src/rrraw.rs                 |  12 +-
+ crates/larp-gpu/src/rrraw/guides/mod.rs      |  18 ++
+ crates/larp-gpu/src/rrraw/state.rs           |  50 ++++-
+ crates/larp-hle/src/beer.rs                  | 188 ++++++++++++++++---
+ crates/larp-hle/src/modules/gameinput.rs     |   5 +-
+ crates/larp-hle/src/settings.rs              |  12 +-
+ crates/larp-hle/src/settings/menu.rs         |   2 +
+ crates/larp-hle/src/settings/menu/catalog.rs |   3 +
+ crates/larp-hle/src/settings/menu/change.rs  |  17 ++
+ crates/larp-hle/src/settings/menu/input.rs   |   7 +-
+ crates/larp-hle/src/settings/menu/tests.rs   |  28 +++
+ 18 files changed, 363 insertions(+), 43 deletions(-)
+
+diff --git a/README.md b/README.md
+index 8eada20f..993c0816 100644
+--- a/README.md
++++ b/README.md
+@@ -312,7 +312,7 @@ Optional environment variables for troubleshooting are listed below. Restart the
+ | `LARP_PIPELINE_BANNER=startup` | Show compilation progress only during startup. The launcher's hide option still takes precedence. |
+ | `LARP_KEEP_GRAPHICS_PIPELINES=base` | Keep extra base pipelines in RAM. `all` adds quad variants. Both can increase startup time and memory use. Extra retention stops below 4 GiB of physical or commit headroom. Leave unset for selective preloading. |
+ | `LARP_RR_PREWARM_SR=0` | Skip early creation of the fallback upscaler on high-memory GPUs. |
+-| `LARP_RR_RAW=1` | Experimental. Raw reflections: the game traces reflections at the full render size and hands them on unfiltered, and DLSS Ray Reconstruction cleans them. Sharper reflections that also show water and glass right, at the cost of some FPS. Needs DLSS with Ray Reconstruction on at the start; both then stay on for the run. Off by default. Some pipelines are prepared again at the next start after a change. |
++| `LARP_RR_RAW=1` | Experimental. Raw reflections: the game traces reflections at the full render size and hands them on unfiltered, and DLSS Ray Reconstruction cleans them. Sharper reflections that also show water and glass right, at the cost of some FPS. Needs DLSS with Ray Reconstruction on at the start; both then stay on for the run. F12, or **Raw reflections** in the F10 graphics settings, switches them while you play. Off by default. Some pipelines are prepared again at the next start after a change. |
+ | `LARP_ANISO_16=0` | Use the game's own anisotropic filtering instead of 16x, which is on by default. Some pipelines are prepared again at the next start after a change. Same as **16x anisotropic filtering** in F10 and the launcher. While set, the variable wins, but the Windows launcher clears it. |
+ | `LARP_FULL_REFLECTIONS=1` | Trace reflections at full detail at every quality level, as the game's own Ultra level does. Off by default. Costs some FPS. Does not rebuild shaders. Same as **Full-detail reflections** in F10 and the launcher. While set, the variable wins, but the Windows launcher clears it. |
+ | `LARP_SECONDARY_MIP_BIAS=soft` | Softer textures with upscaling, for less shimmer on fine patterns such as metal grating and fabric. The default, `sharp`, uses the sharpness the game sets for its upscaler. `off` ignores it, which looks blurrier. Does not rebuild shaders. Same as **Texture sharpness** in F10 and the launcher. While set, the variable wins, but the Windows launcher clears it. |
+diff --git a/apps/larp/src/evidence/settings.rs b/apps/larp/src/evidence/settings.rs
+index c4b1f95f..2a6b9cf6 100644
+--- a/apps/larp/src/evidence/settings.rs
++++ b/apps/larp/src/evidence/settings.rs
+@@ -176,6 +176,7 @@ impl Settings {
+                     | Target::PanelScale
+                     | Target::PerfAlerts
+                     | Target::RainFix
++                    | Target::RawReflections
+             ) {
+                 continue;
+             }
+diff --git a/crates/larp-game/src/settings.rs b/crates/larp-game/src/settings.rs
+index 1cbd784a..b34700ef 100644
+--- a/crates/larp-game/src/settings.rs
++++ b/crates/larp-game/src/settings.rs
+@@ -99,6 +99,8 @@ pub enum Target {
+     /// Whether reflections are traced on the full grid at every quality level, as the
+     /// title's Ultra does (`apps/larp`, `gi_ultra`): 0 the level's own, 1 the full grid.
+     FullReflections,
++    /// Whether an armed boot hands the title's reflections on unfiltered now (`larp_gpu::rrraw`): 0, 1.
++    RawReflections,
+     /// The title's first-person camera: 0 off, 1 on.
+     FirstPerson,
+     /// Horizontal field of view in whole degrees at 16:9. Default leaves the camera alone.
+@@ -182,6 +184,7 @@ impl Target {
+             Target::TextureSharpness => Some("sharp"),
+             Target::AnisotropicFiltering => Some("on"),
+             Target::FullReflections => Some("off"),
++            Target::RawReflections => Some("on"),
+             Target::FirstPerson => Some("off"),
+             Target::FirstPersonFov => Some("game"),
+             Target::ScreenEffect(_) => Some("on"),
+@@ -231,6 +234,7 @@ impl Target {
+             | Target::TextureSharpness
+             | Target::AnisotropicFiltering
+             | Target::FullReflections
++            | Target::RawReflections
+             | Target::FirstPerson
+             | Target::FirstPersonFov
+             | Target::ScreenEffect(_)
+@@ -843,6 +847,17 @@ pub const SETTINGS: &[Setting] = &[
+         when: When::Now,
+         env: Some("LARP_RR"),
+     },
++    Setting {
++        key: "rr_raw",
++        page: Page::Picture,
++        label: "Raw reflections",
++        about: "Hands reflections to Ray Reconstruction unfiltered, sharper than after the title's own filter. Needs a start with LARP_RR_RAW=1. F12 switches.",
++        target: Target::RawReflections,
++        choices: &[c("off", 0.0), c("on", 1.0)],
++        when: When::Now,
++        // LARP_RR_RAW only makes a run able to: it does not fix the choice.
++        env: None,
++    },
+     Setting {
+         key: "neural_rendering",
+         page: Page::Picture,
+diff --git a/crates/larp-gpu/src/dlss.rs b/crates/larp-gpu/src/dlss.rs
+index e4a07243..1c6eddb6 100644
+--- a/crates/larp-gpu/src/dlss.rs
++++ b/crates/larp-gpu/src/dlss.rs
+@@ -2494,10 +2494,11 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
+         // the original reactive input even if RR creation or evaluation fails.
+         drop(restore_glass);
+         if let Some(guides) = guides {
+-            // Beer RR: no exposure of its own over the title's picture, as larp-more-better's.
++            // Beer RR: no exposure of its own over the title's picture, as larp-more-better's. Also
++            // while it is switched off: another request would make the feature again at the switch.
+             let request = FeatureRequest {
+                 packed: Some(guides.packed),
+-                auto_exposure: auto_exposure && raw_frame.is_none(),
++                auto_exposure: auto_exposure && !crate::rrraw::state::boot_mode(),
+                 ..request
+             };
+             let (feature, made) = ensure_feature(ngx, ctx, &ctx.rr_feature, raw, render, request);
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 0ebe69c3..08db5ed1 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -8839,7 +8839,7 @@ impl State {
+         }
+         // By host object: a title pipeline released and another made at its
+         // address is another host pipeline (the list keeps the old one).
+-        let token = if compute && crate::rrraw::armed() { self.raw_bind_token(p) } else { crate::rrraw::state::Token::STOCK };
++        let token = if compute && crate::rrraw::recording() { self.raw_bind_token(p) } else { crate::rrraw::state::Token::STOCK };
+         let pso = p.bound_pso(token);
+         if self.host_pipeline != pso.as_raw() as usize {
+             let list_id = list.id();
+@@ -10485,7 +10485,7 @@ impl State {
+         #[cfg(feature = "diagnostics")]
+         self.note_views(list, true, None);
+         inc_dispatched();
+-        if crate::rrraw::armed() && x != 0 && y != 0 && z != 0 {
++        if crate::rrraw::recording() && x != 0 && y != 0 && z != 0 {
+             self.raw_dispatched(list, p);
+         }
+     }
+@@ -15476,7 +15476,7 @@ impl State {
+             #[cfg(feature = "diagnostics")]
+             self.note_views(list, false, None);
+             inc_drawn();
+-            if crate::rrraw::armed() && vertices == 3 && instances == 1 {
++            if crate::rrraw::recording() && vertices == 3 && instances == 1 {
+                 self.raw_trace_drawn(list);
+             }
+         }
+@@ -16167,7 +16167,8 @@ impl State {
+         let recorded = self.record_before(list, kind == DISPATCH, || {
+             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
+         });
+-        let raw_gate = if kind == DISPATCH && crate::rrraw::armed() {
++        let raw_recording = kind == DISPATCH && crate::rrraw::recording();
++        let raw_gate = if raw_recording {
+             counter.as_ref().zip(p.raw_program()).and_then(|((counter, address), program)| {
+                 crate::rrraw::state::role_of(program)?;
+                 Some(if crate::rrraw::indirect::supported(program) {
+@@ -16229,7 +16230,7 @@ impl State {
+         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
+         if kind == DISPATCH {
+             inc_dispatched();
+-            if crate::rrraw::armed() {
++            if raw_recording {
+                 match raw_gate {
+                     Some(Ok(gate)) => gate.run(list, || self.raw_dispatched(list, p)),
+                     Some(Err(why)) => {
+diff --git a/crates/larp-gpu/src/overlay/advisor.rs b/crates/larp-gpu/src/overlay/advisor.rs
+index a4a13641..776f3104 100644
+--- a/crates/larp-gpu/src/overlay/advisor.rs
++++ b/crates/larp-gpu/src/overlay/advisor.rs
+@@ -929,9 +929,25 @@ struct Shared {
+     previous_cap: Option<u32>,
+     /// The banner given to the overlay last.
+     drawn: Option<Notice>,
++    /// A note of something else than performance, and when it goes.
++    note: Option<([String; 2], Instant)>,
+ }
+ 
+-static STATE: Mutex<Shared> = Mutex::new(Shared { alerts: Alerts::new(), previous_cap: None, drawn: None });
++static STATE: Mutex<Shared> = Mutex::new(Shared { alerts: Alerts::new(), previous_cap: None, drawn: None, note: None });
++
++/// Shows `lines` for `shown` where the alerts do, whatever `perf_alerts` says. An alert goes first.
++pub fn note_for(lines: [String; 2], shown: Duration) {
++    STATE.lock().unwrap_or_else(|e| e.into_inner()).note = Some((lines, Instant::now() + shown));
++}
++
++fn noted(state: &mut Shared, now: Instant) -> Option<Notice> {
++    let ([headline, detail], until) = state.note.as_ref()?;
++    if now >= *until {
++        state.note = None;
++        return None;
++    }
++    Some(Notice::Warning { headline: headline.clone(), detail: detail.clone(), keys: Default::default() })
++}
+ 
+ /// [`DISMISS_KEY`] was pressed (`larp_hle`'s gameinput). Whether it did
+ /// anything; if not the title keeps the key.
+@@ -1024,8 +1040,13 @@ fn tick(now: Instant, fps: Option<f32>) {
+         let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+         state.previous_cap = None;
+         state.alerts.step(now, [None; KINDS.len()], mode);
+-        if state.drawn.take().is_some() {
+-            super::hide_alert();
++        let note = noted(&mut state, now);
++        if note != state.drawn {
++            match &note {
++                Some(notice) => super::show_notice(notice.clone()),
++                None => super::hide_alert(),
++            }
++            state.drawn = note;
+         }
+         return;
+     }
+@@ -1038,6 +1059,7 @@ fn tick(now: Instant, fps: Option<f32>) {
+     // The bar would repeat the progress card right above it.
+     let told = matches!(diagnosis, Diagnosis::CompilingShaders { .. }) && super::top_shown();
+     let banner = state.alerts.banner(mode, &diagnosis).filter(|b| !(told && matches!(b, Notice::Limiter(_))));
++    let banner = banner.or_else(|| noted(&mut state, now));
+     if banner == state.drawn {
+         return;
+     }
+diff --git a/crates/larp-gpu/src/rr.rs b/crates/larp-gpu/src/rr.rs
+index a02891d1..5d0f11b3 100644
+--- a/crates/larp-gpu/src/rr.rs
++++ b/crates/larp-gpu/src/rr.rs
+@@ -684,7 +684,7 @@ pub(crate) fn gather(
+         STALE_GAP.set(now.checked_sub(bound.frame));
+         return fallback(&format!("G-buffer {} not bound in the last {limit} frames", gbuffer::pass_key(&map.pass)));
+     }
+-    let raw = crate::rrraw::state::boot_mode();
++    let raw = crate::rrraw::state::boot_live();
+     let mut held = Vec::new();
+     let mut hit_tex = None;
+     // (The raw reflections write their own over the whole frame.)
+diff --git a/crates/larp-gpu/src/rrraw.rs b/crates/larp-gpu/src/rrraw.rs
+index c306e250..61d0f104 100644
+--- a/crates/larp-gpu/src/rrraw.rs
++++ b/crates/larp-gpu/src/rrraw.rs
+@@ -8,7 +8,9 @@ pub(crate) mod indirect;
+ pub(crate) mod layers;
+ pub mod state;
+ 
+-pub use state::{ArmReport, TitleMode, arm, armed, frame_token, issue_token, requested, wanted};
++pub use state::{
++    ArmReport, TitleMode, arm, armed, ask_live, frame_token, issue_token, live_asked, requested, take_live, wanted,
++};
+ 
+ use crate::descriptor::View;
+ use crate::host::HostList;
+@@ -1318,6 +1320,12 @@ fn present_armed(list: &HostList) {
+     }
+ }
+ 
++/// Whether what the title records now can be of a raw frame: an armed boot, and not switched off.
++#[inline]
++pub(crate) fn recording() -> bool {
++    armed() && (state::boot_live() || !state::boot_mode())
++}
++
+ fn present_with(armed: bool, run: impl FnOnce()) {
+     if armed {
+         run();
+@@ -1351,7 +1359,7 @@ pub(crate) fn replaces_snapshot() -> bool {
+ 
+ /// Whether the evaluate being recorded takes its hit distance from the raw chain instead of the resolve snapshot.
+ pub(crate) fn replaces_hit() -> bool {
+-    armed() && (state::boot_mode() || EVAL_RAW.load(Relaxed))
++    armed() && (state::boot_live() || EVAL_RAW.load(Relaxed))
+ }
+ 
+ fn hit_chain(
+diff --git a/crates/larp-gpu/src/rrraw/guides/mod.rs b/crates/larp-gpu/src/rrraw/guides/mod.rs
+index a1ebfa25..56a0ccdf 100644
+--- a/crates/larp-gpu/src/rrraw/guides/mod.rs
++++ b/crates/larp-gpu/src/rrraw/guides/mod.rs
+@@ -247,11 +247,29 @@ impl Target {
+         let resource =
+             resource.ok_or("raw reflection guide target creation returned no resource")?;
+         crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap, &resource);
++        keep_on_card(&host.device, &resource);
+         *target = Some((render, resource.clone()));
+         Ok(resource)
+     }
+ }
+ 
++/// Ray Reconstruction reads these every frame: they are the last to leave the card when its memory
++/// is short (larp-more-better v0.8.1, `residency::set_resource`; skuza-oss/vodka #5231).
++fn keep_on_card(device: &ID3D12Device, resource: &ID3D12Resource) {
++    use windows::core::Interface;
++    let set = || -> windows::core::Result<()> {
++        let device: ID3D12Device1 = device.cast()?;
++        let objects = [Some(resource.cast::<ID3D12Pageable>()?)];
++        let priorities = [D3D12_RESIDENCY_PRIORITY_HIGH];
++        // SAFETY: arrays of one, the resource live.
++        unsafe { device.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) }
++    };
++    if let Err(error) = set() {
++        static SAID: std::sync::Once = std::sync::Once::new();
++        SAID.call_once(|| tracing::warn!(%error, "raw reflections: the guides keep the usual memory priority"));
++    }
++}
++
+ const SURFACE: &str = r#"
+ float3 env_brdf(float3 f0, float alpha, float ndotv) {
+     ndotv = abs(ndotv);
+diff --git a/crates/larp-gpu/src/rrraw/state.rs b/crates/larp-gpu/src/rrraw/state.rs
+index 5be76dbd..93f52678 100644
+--- a/crates/larp-gpu/src/rrraw/state.rs
++++ b/crates/larp-gpu/src/rrraw/state.rs
+@@ -957,12 +957,39 @@ pub(crate) fn boot_mode() -> bool {
+     BEER_BOOT.load(Relaxed)
+ }
+ 
++/// Whether the title hands its reflections on unfiltered now: armed at the start, and switched on.
++pub(crate) fn boot_live() -> bool {
++    boot_mode() && BEER_LIVE.load(Relaxed)
++}
++
++/// What the player asked for (the option `rr_raw`, its key); taken over at the title's next frame.
++pub fn ask_live(on: bool) {
++    LIVE_ASKED.store(on, Relaxed);
++}
++
++pub fn live_asked() -> bool {
++    LIVE_ASKED.load(Relaxed)
++}
++
++/// At the start of a title frame: takes over what was asked for and says whether this frame is raw.
++pub fn take_live() -> bool {
++    let on = live_asked();
++    if BEER_LIVE.swap(on, Relaxed) != on {
++        if on {
++            // What was held when it went off is of an old view.
++            reset_boot_generation();
++        }
++        tracing::info!(on, "raw reflections switched");
++    }
++    on
++}
++
+ pub(crate) fn boot_surfaces() -> bool {
+-    boot_mode() && boot_knobs().guides
++    boot_live() && boot_knobs().guides
+ }
+ 
+ pub(crate) fn boot_frame() -> Option<BootFrame> {
+-    boot_mode().then(|| beer().frame(crate::queue::presented() + 1, boot_knobs()))
++    boot_live().then(|| beer().frame(crate::queue::presented() + 1, boot_knobs()))
+ }
+ 
+ pub(crate) fn boot_generation() -> u64 {
+@@ -1962,6 +1989,8 @@ static TAINT_SHOWN: Mutex<Option<Taint>> = Mutex::new(None);
+ static ARM_BITS: AtomicU32 = AtomicU32::new(0);
+ static ARM_DECIDED: AtomicBool = AtomicBool::new(false);
+ static BEER_BOOT: AtomicBool = AtomicBool::new(false);
++static BEER_LIVE: AtomicBool = AtomicBool::new(true);
++static LIVE_ASKED: AtomicBool = AtomicBool::new(true);
+ 
+ const WANTED_FROM_BOOT: u8 = 0;
+ const WANTED_OFF: u8 = 1;
+@@ -2671,6 +2700,23 @@ mod tests {
+         assert_eq!(row.words, Some(words));
+         assert!(row.to_string().contains("raw_sentinel_words=12 raw_canon_nan_words=0"));
+         assert_eq!(present_row().unwrap().words, None);
++
++        // Switched off, the frames record as the title's own; what a boot decided stays.
++        assert!(boot_live() && boot_frame().is_some());
++        let generation = boot_generation();
++        ask_live(false);
++        assert!(boot_live(), "not before the title's next frame");
++        assert!(!take_live() && !take_live());
++        assert!(armed() && boot_mode() && !boot_live() && !boot_surfaces());
++        assert!(boot_frame().is_none() && frame_token() == Token::STOCK);
++        assert!(!crate::rrraw::recording() && !crate::rrraw::replaces_hit());
++        assert_eq!(boot_generation(), generation);
++        ask_live(true);
++        assert!(take_live() && take_live());
++        assert!(crate::rrraw::recording() && crate::rrraw::replaces_hit());
++        // What was held before is of an old view; once per switch.
++        assert_eq!(boot_generation(), generation + 1);
++        assert_eq!(boot_frame().unwrap().generation, generation + 1);
+     }
+ 
+     const STEADY: Inputs = Inputs { presents: 0, rr_denoising: true, rr_broken: false };
+diff --git a/crates/larp-hle/src/beer.rs b/crates/larp-hle/src/beer.rs
+index 163e5a29..2185483c 100644
+--- a/crates/larp-hle/src/beer.rs
++++ b/crates/larp-hle/src/beer.rs
+@@ -1,8 +1,13 @@
+-//! Beer RR on the title's side (larp-more-better v0.8.1, GPL-3.0-or-later): the seven bytes that make
+-//! the title trace its reflections at full size and hand them on unfiltered, for DLSS Ray
+-//! Reconstruction to clean (`larp_gpu::rrraw`). `LARP_RR_RAW=1`, taken at the start and kept for the run.
++//! Beer RR on the title's side (larp-more-better v0.8.1, GPL-3.0-or-later): the title traces its
++//! reflections at full size and hands them on unfiltered, for DLSS Ray Reconstruction to clean
++//! (`larp_gpu::rrraw`). `LARP_RR_RAW=1` at the start.
++//!
++//! The option `rr_raw` and its key switch it while the game runs. As in larp-more-better's hooked
++//! route the full size stays in both states: the title makes its buffers for it once. The rest is
++//! decided at the start of each title frame ([`frame`]): whether the title takes reflections from
++//! the screen, its own filter passes, and its own history. No code is written while the title runs.
+ 
+-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
++use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicUsize, Ordering::Relaxed};
+ 
+ use larp_gpu::rrraw::{ArmReport, TitleMode};
+ 
+@@ -16,7 +21,25 @@ struct Site {
+ const HALF_GRID: &[u8] = &[1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
+ const FULL_GRID: &[u8] = &[0; 12];
+ 
+-const SITES: [Site; 7] = [
++/// The title's own filter passes, how many.
++const SR_SPATIAL: usize = 0x06B4_E030;
++/// Set, the title's next frame update drops its history of the reflections, and clears it.
++const REFL_CUT: usize = 0x06B4_E038;
++
++/// The title's choice between the screen and the rays for one reflection pass:
++/// `vmovss xmm0, [input]; vucomiss xmm0, [one]; setae al`.
++const TRACE: usize = 0x0359_2869;
++const TRACE_STOCK: [u8; 19] = [
++    0xc5, 0xfa, 0x10, 0x05, 0x4b, 0x90, 0x5b, 0x07, 0xc5, 0xf8, 0x2e, 0x05, 0x5f, 0x46, 0xa3, 0x02, 0x0f, 0x93, 0xc0,
++];
++const TRACE_INPUT: i32 = 0x0AB4_B8BC;
++const TRACE_ONE: i32 = 0x05FC_6ED8;
++
++/// The title's update of its reflections, once at the start of each of its frames.
++const FRAME_UPDATE: usize = 0x0022_AEE0;
++const FRAME_UPDATE_ENTRY: [u8; 6] = [0x56, 0x53, 0x48, 0x83, 0xec, 0x28];
++
++const SITES: [Site; 4] = [
+     // The reflections are traced at the render size, not at half of it.
+     Site {
+         name: "upscale_store",
+@@ -24,34 +47,74 @@ const SITES: [Site; 7] = [
+         stock: &[0x0f, 0x97, 0x05, 0xdd, 0x28, 0x56, 0x05],
+         raw: &[0xc6, 0x05, 0xdd, 0x28, 0x56, 0x05, 0x00],
+     },
+-    // No spatial filter passes.
+-    Site {
+-        name: "spatial_store",
+-        rva: 0x01EE_D726,
+-        stock: &[0x8b, 0x8d, 0x38, 0x01, 0x00, 0x00],
+-        raw: &[0x31, 0xc9, 0x0f, 0x1f, 0x40, 0x00],
+-    },
+-    // No history of the title's own.
+-    Site {
+-        name: "cut_each_frame",
+-        rva: 0x0022_AF09,
+-        stock: &[0x0f, 0x84, 0x03, 0x01, 0x00, 0x00],
+-        raw: &[0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00],
+-    },
+     Site { name: "grid_low", rva: 0x06B4_D780, stock: HALF_GRID, raw: FULL_GRID },
+     Site { name: "grid_medium", rva: 0x06B4_D880, stock: HALF_GRID, raw: FULL_GRID },
+     Site { name: "grid_high", rva: 0x06B4_D980, stock: HALF_GRID, raw: FULL_GRID },
+-    // Every reflection is traced, none taken from the screen.
+-    Site { name: "no_screen_space", rva: 0x0359_2879, stock: &[0x0f, 0x93, 0xc0], raw: &[0xb0, 0x00, 0x90] },
+ ];
+ 
+ static ARMED: AtomicBool = AtomicBool::new(false);
++static BASE: AtomicUsize = AtomicUsize::new(0);
++/// Whether the frame being made is raw. The title's code reads it ([`trace_stub`]).
++static RAW: AtomicU8 = AtomicU8::new(0);
++/// The title's own filter passes, from before a raw frame took them out.
++static OWN_SPATIAL: AtomicI32 = AtomicI32::new(0);
+ 
+-/// Whether the title hands its reflections on unfiltered in this run.
++/// Whether the title can hand its reflections on unfiltered in this run.
+ pub fn armed() -> bool {
+     ARMED.load(Relaxed)
+ }
+ 
++/// What stands for [`TRACE_STOCK`]: the same comparison, answered with "trace it" while `flag` is not 0.
++/// It uses rcx, which the title writes next.
++fn trace_stub(base: usize, flag: usize) -> Vec<u8> {
++    let mut code = vec![0x48, 0xb9]; // mov rcx, base
++    code.extend((base as u64).to_le_bytes());
++    code.extend([0xc5, 0xfa, 0x10, 0x81]); // vmovss xmm0, [rcx + input]
++    code.extend(TRACE_INPUT.to_le_bytes());
++    code.extend([0xc5, 0xf8, 0x2e, 0x81]); // vucomiss xmm0, [rcx + one]
++    code.extend(TRACE_ONE.to_le_bytes());
++    code.extend([0x0f, 0x93, 0xc0]); // setae al
++    code.extend([0x48, 0xb9]); // mov rcx, flag
++    code.extend((flag as u64).to_le_bytes());
++    // mov cl, [rcx]; not cl; and al, cl; ret: al, 0 or 1, stays while the flag is 0; else it is 0.
++    code.extend([0x8a, 0x09, 0xf6, 0xd1, 0x20, 0xc8, 0xc3]);
++    code
++}
++
++/// At the start of the title's update of its reflections, each frame, on its thread.
++unsafe extern "C" fn frame(_regs: *mut larp_loader::callhook::Regs) {
++    if !armed() {
++        return;
++    }
++    let base = BASE.load(Relaxed);
++    let raw = larp_gpu::rrraw::take_live();
++    RAW.store(raw.into(), Relaxed);
++    // SAFETY: two words of the title's data, by contract; it writes them on this thread, and at
++    // its frame reset, which no frame runs beside.
++    unsafe { apply(raw, (base + SR_SPATIAL) as *mut i32, (base + REFL_CUT) as *mut u8) };
++}
++
++/// # Safety
++/// Both must be valid.
++unsafe fn apply(raw: bool, spatial: *mut i32, cut: *mut u8) {
++    // SAFETY: the caller's.
++    unsafe {
++        let now = spatial.read_volatile();
++        if raw {
++            if now != 0 {
++                OWN_SPATIAL.store(now, Relaxed);
++                spatial.write_volatile(0);
++            }
++            cut.write_volatile(1);
++        } else {
++            let own = OWN_SPATIAL.swap(0, Relaxed);
++            if now == 0 && own != 0 {
++                spatial.write_volatile(own);
++            }
++        }
++    }
++}
++
+ /// Before the title's threads start. An error: a patch that failed could not be taken back.
+ ///
+ /// # Safety
+@@ -75,6 +138,25 @@ pub unsafe fn arm_at_boot(base: usize, reconstruction: bool) -> Result<(), Strin
+         refuse("site_mismatch");
+         return Ok(());
+     }
++    // These two first, while nothing has to be taken back: they change nothing until it is armed.
++    // SAFETY: the caller's; `hook_entry` checks the bytes, which are whole instructions no code
++    // jumps into.
++    if let Err(error) =
++        unsafe { larp_loader::callhook::hook_entry(base + FRAME_UPDATE, &FRAME_UPDATE_ENTRY, frame) }
++    {
++        println!("beer rr        off: the title's update of its reflections not hooked: {error}");
++        refuse("no_frame_hook");
++        return Ok(());
++    }
++    // SAFETY: the caller's; `call_stub` checks the bytes, which are whole instructions the title
++    // only enters at their first, and the stub leaves what it still needs.
++    if let Err(error) =
++        unsafe { larp_loader::call_stub(base + TRACE, &TRACE_STOCK, &trace_stub(base, RAW.as_ptr() as usize)) }
++    {
++        println!("beer rr        off: the choice of the trace at title+{TRACE:#x} not placed: {error}");
++        refuse("trace_stub");
++        return Ok(());
++    }
+     for (at, site) in SITES.iter().enumerate() {
+         // SAFETY: the caller's; the bytes there were just checked.
+         if let Err(error) = unsafe { larp_loader::patch(base + site.rva, site.stock, site.raw) } {
+@@ -88,10 +170,11 @@ pub unsafe fn arm_at_boot(base: usize, reconstruction: bool) -> Result<(), Strin
+             return Ok(());
+         }
+     }
++    BASE.store(base, Relaxed);
+     ARMED.store(true, Relaxed);
+     let report = ArmReport { sites: ArmReport::ALL_SITES, hooks: 0, title: TitleMode::Beer, reason: "ok" };
+     if larp_gpu::rrraw::arm(report) {
+-        println!("beer rr        on: unfiltered reflections at the render size, cleaned by Ray Reconstruction");
++        println!("beer rr        on: unfiltered reflections at the render size, cleaned by Ray Reconstruction (F12 switches)");
+     }
+     Ok(())
+ }
+@@ -100,6 +183,65 @@ pub unsafe fn arm_at_boot(base: usize, reconstruction: bool) -> Result<(), Strin
+ mod tests {
+     use super::*;
+ 
++    /// The stub stands on its own but for the two words of the title and the flag.
++    #[test]
++    fn the_stub_answers_as_the_title_does_unless_the_frame_is_raw() {
++        let (input, one) = (TRACE_INPUT as usize, TRACE_ONE as usize);
++        // The title's displacements lead to the two words the stub reads.
++        let target = |at: usize, end: usize| {
++            TRACE + end + i32::from_le_bytes(TRACE_STOCK[at..at + 4].try_into().unwrap()) as usize
++        };
++        assert_eq!((target(4, 8), target(12, 16)), (input, one));
++        // Two words at those distances from a base, without the image between them.
++        static WORDS: [f32; 3] = [0.0, 1.0, 2.0];
++        let mut code = trace_stub(0, 0);
++        assert!(code.len() <= 48);
++        let base = WORDS.as_ptr() as u64;
++        code[2..10].copy_from_slice(&base.to_le_bytes());
++        code[18 + 4..18 + 8].copy_from_slice(&4i32.to_le_bytes());
++        for (value, raw) in [(0usize, 0u8), (1, 0), (2, 0), (0, 1), (1, 1), (2, 1)] {
++            let mut code = code.clone();
++            code[14..18].copy_from_slice(&(value as i32 * 4).to_le_bytes());
++            code[31..39].copy_from_slice(&(std::ptr::from_ref(&raw) as u64).to_le_bytes());
++            // SAFETY: a page of our own, with our code, which returns in al and reads the words above.
++            let answer = unsafe {
++                use windows_sys::Win32::System::Memory::{
++                    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
++                };
++                let page = VirtualAlloc(std::ptr::null(), code.len(), MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
++                assert!(!page.is_null());
++                std::ptr::copy_nonoverlapping(code.as_ptr(), page.cast::<u8>(), code.len());
++                let answer = std::mem::transmute::<*mut std::ffi::c_void, extern "win64" fn() -> u8>(page)();
++                VirtualFree(page, 0, MEM_RELEASE);
++                answer
++            };
++            assert_eq!(answer, u8::from(value >= 1 && raw == 0), "value {value} raw {raw}");
++        }
++    }
++
++    #[test]
++    fn a_raw_frame_takes_the_titles_filter_out_and_the_next_other_one_puts_it_back() {
++        let (mut spatial, mut cut) = (2i32, 0u8);
++        let mut step = |raw| {
++            // SAFETY: two locals.
++            unsafe { apply(raw, &mut spatial, &mut cut) };
++            (spatial, std::mem::take(&mut cut))
++        };
++        assert_eq!(step(false), (2, 0));
++        assert_eq!(step(true), (0, 1));
++        assert_eq!(step(true), (0, 1));
++        assert_eq!(step(false), (2, 0));
++        assert_eq!(step(false), (2, 0));
++        // A title that filters nothing is left so.
++        spatial = 0;
++        let mut step = |raw| {
++            // SAFETY: two locals.
++            unsafe { apply(raw, &mut spatial, &mut cut) };
++            spatial
++        };
++        assert_eq!([step(false), step(true), step(false)], [0; 3]);
++    }
++
+     #[test]
+     fn every_patch_keeps_the_length_and_no_two_overlap() {
+         for site in &SITES {
+diff --git a/crates/larp-hle/src/modules/gameinput.rs b/crates/larp-hle/src/modules/gameinput.rs
+index 02f23fe5..f8fb8da5 100644
+--- a/crates/larp-hle/src/modules/gameinput.rs
++++ b/crates/larp-hle/src/modules/gameinput.rs
+@@ -645,10 +645,11 @@ pub(crate) fn is_alt(vk: u8) -> bool {
+ /// Menu inputs held on the host's pads (joined) and keyboard.
+ fn menu_held(pad: &PadState, keys: &[KeyState], back: u32, chord: bool) -> u32 {
+     use crate::settings as menu;
+-    // Virtual keys: F10, F7, the arrows, Enter, Escape, Delete, Page Up, Page Down.
+-    const KEYS: [(u8, u32); 11] = [
++    // Virtual keys: F10, F7, F12, the arrows, Enter, Escape, Delete, Page Up, Page Down.
++    const KEYS: [(u8, u32); 12] = [
+         (0x79, menu::TOGGLE),
+         (0x76, menu::FIRST_PERSON),
++        (0x7B, menu::RAW_REFLECTIONS),
+         (0x26, menu::UP),
+         (0x28, menu::DOWN),
+         (0x25, menu::LEFT),
+diff --git a/crates/larp-hle/src/settings.rs b/crates/larp-hle/src/settings.rs
+index 83e0bfc4..31d6d6c7 100644
+--- a/crates/larp-hle/src/settings.rs
++++ b/crates/larp-hle/src/settings.rs
+@@ -39,7 +39,9 @@ use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, ScreenEffect, Setting, Tar
+ 
+ #[cfg(test)]
+ pub(crate) use menu::first_binding_row;
+-pub(crate) use menu::{BACK_PADS, BackPads, PAD_BACK, RESET, SCRIPT_BACK, input_with_pad_ids, pointer, suspend};
++pub(crate) use menu::{
++    BACK_PADS, BackPads, PAD_BACK, RAW_REFLECTIONS, RESET, SCRIPT_BACK, input_with_pad_ids, pointer, suspend,
++};
+ pub use menu::{
+     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input,
+     input_with_keys,
+@@ -401,6 +403,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
+         | Target::NeuralRenderingSkinDetail
+         | Target::NeuralRenderingAutoMask
+         | Target::NeuralRenderingPreset
++        | Target::RawReflections
+         | Target::RainFix
+         | Target::StickSensitivity(_)
+         | Target::StickCurve(_)
+@@ -496,6 +499,7 @@ fn ours(def: &Setting, value: Option<f64>) {
+         Target::TextureSharpness => larp_gpu::ask_texture_sharpness(value.unwrap_or(0.0) as u32),
+         Target::AnisotropicFiltering => larp_gpu::ask_aniso16(value != Some(0.0)),
+         Target::FullReflections => FULL_REFLECTIONS.store(value == Some(1.0), Ordering::Relaxed),
++        Target::RawReflections => larp_gpu::rrraw::ask_live(value != Some(0.0)),
+         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+         Target::FirstPersonFov => FIRST_PERSON_FOV.store(value.unwrap_or(0.0) as u8, Ordering::Relaxed),
+         // Read once, at the first translation; the aim vignette by `apps/larp` through
+@@ -553,6 +557,10 @@ fn ours_status(def: &Setting) -> String {
+         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
+         Target::Sharpening | Target::Sharpener => larp_gpu::sharpen::status(),
+         Target::RayReconstruction => larp_gpu::rr::status(),
++        Target::RawReflections if !crate::beer::armed() => {
++            "Not available in this run. Needs Ray Reconstruction and LARP_RR_RAW=1 at the start.".into()
++        }
++        Target::RawReflections => String::new(),
+         Target::NeuralRendering
+         | Target::NeuralRenderingScale
+         | Target::NeuralRenderingPasses
+@@ -1019,6 +1027,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
+             | Target::TextureSharpness
+             | Target::AnisotropicFiltering
+             | Target::FullReflections
++            | Target::RawReflections
+             | Target::FirstPerson
+             | Target::FirstPersonFov
+             | Target::ScreenEffect(_)
+@@ -1079,6 +1088,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
+             | Target::TextureSharpness
+             | Target::AnisotropicFiltering
+             | Target::FullReflections
++            | Target::RawReflections
+             | Target::FirstPerson
+             | Target::FirstPersonFov
+             | Target::ScreenEffect(_)
+diff --git a/crates/larp-hle/src/settings/menu.rs b/crates/larp-hle/src/settings/menu.rs
+index 17abe62a..02e02a6e 100644
+--- a/crates/larp-hle/src/settings/menu.rs
++++ b/crates/larp-hle/src/settings/menu.rs
+@@ -42,6 +42,8 @@ pub(crate) const PAD_BACK: u32 = 0x400;
+ pub(crate) const BACK_PADS: usize = 5;
+ pub(crate) const SCRIPT_BACK: u32 = PAD_BACK << BACK_PADS;
+ pub(crate) const RESET: u32 = SCRIPT_BACK << 1;
++/// F12 switches the `rr_raw` option even when the menu is closed.
++pub(crate) const RAW_REFLECTIONS: u32 = RESET << 1;
+ const BACK_SOURCES: u32 = BACK | SCRIPT_BACK | (((1 << BACK_PADS) - 1) * PAD_BACK);
+ 
+ #[derive(Clone, Copy, Debug, Default)]
+diff --git a/crates/larp-hle/src/settings/menu/catalog.rs b/crates/larp-hle/src/settings/menu/catalog.rs
+index beaf8cdb..fded0b70 100644
+--- a/crates/larp-hle/src/settings/menu/catalog.rs
++++ b/crates/larp-hle/src/settings/menu/catalog.rs
+@@ -193,6 +193,9 @@ options! {
+             .when(|v| v("upscaler") > 0.0 && v("upscaler_sharpening") > 0.0),
+         "ray_reconstruction" => row("Ray Reconstruction",
+             "Uses DLSS to clean up noise in ray-traced reflections and shadows. Uses more VRAM."),
++        "rr_raw" => row("Raw reflections",
++            "Gives DLSS the reflections before the game blurs them, so they look sharper. F12 switches it at any time.")
++            .when(|v| v("ray_reconstruction") > 0.0),
+     }
+     SMOOTHNESS("Smoothness and response") {
+         "frame_generation" => row("Frame generation",
+diff --git a/crates/larp-hle/src/settings/menu/change.rs b/crates/larp-hle/src/settings/menu/change.rs
+index fdd00d92..08f6bc08 100644
+--- a/crates/larp-hle/src/settings/menu/change.rs
++++ b/crates/larp-hle/src/settings/menu/change.rs
+@@ -168,6 +168,23 @@ pub(super) fn first_person(s: &mut State) {
+     }
+ }
+ 
++/// The key of the option `rr_raw`: the other choice, saved, with a line over the game that says which.
++/// Nothing in a run without raw reflections: the key is other programs' too (screenshots).
++pub(super) fn raw_reflections(s: &mut State) {
++    if !crate::beer::armed() {
++        return;
++    }
++    let Some(i) = s.opts.iter().position(|o| o.def.target == Target::RawReflections) else { return };
++    let say = |detail: &str| {
++        larp_gpu::overlay::advisor::note_for(["Raw reflections".into(), detail.into()], Duration::from_secs(2));
++    };
++    let on = !larp_gpu::rrraw::live_asked();
++    change(s, i, Some(usize::from(on)));
++    // Also if the file could not be written.
++    larp_gpu::rrraw::ask_live(on);
++    say(if on { "On" } else { "Off" });
++}
++
+ /// The file's value of option `o` becomes `to`: written to the file at
+ /// once, and given to the title at once or at the next start.
+ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
+diff --git a/crates/larp-hle/src/settings/menu/input.rs b/crates/larp-hle/src/settings/menu/input.rs
+index 55f48323..f730773c 100644
+--- a/crates/larp-hle/src/settings/menu/input.rs
++++ b/crates/larp-hle/src/settings/menu/input.rs
+@@ -128,6 +128,11 @@ pub(super) fn poll_at(s: &mut State, held: u32, anything: bool, raw_vks: &[u8],
+         change::flush(s);
+         change::first_person(s);
+     }
++    let raw_reflections = pressed & RAW_REFLECTIONS != 0;
++    if raw_reflections {
++        change::flush(s);
++        change::raw_reflections(s);
++    }
+     if !s.menu.open {
+         if let Some(hold) = &mut s.menu.swallow {
+             hold.sources &= held;
+@@ -142,7 +147,7 @@ pub(super) fn poll_at(s: &mut State, held: u32, anything: bool, raw_vks: &[u8],
+         }
+         return false;
+     }
+-    let mut dirty = first_person;
++    let mut dirty = first_person | raw_reflections;
+     let keys = repeat(&mut s.menu, held, pressed, now);
+     if let Some(action) = navigation(&s.menu, keys)
+         && (s.menu.drag.is_none() || matches!(action, Action::Close(_)))
+diff --git a/crates/larp-hle/src/settings/menu/tests.rs b/crates/larp-hle/src/settings/menu/tests.rs
+index 86e1b41c..1db6d43b 100644
+--- a/crates/larp-hle/src/settings/menu/tests.rs
++++ b/crates/larp-hle/src/settings/menu/tests.rs
+@@ -478,6 +478,34 @@ fn rain_fix_changes_live_and_reset_restores_the_launcher_default() {
+     std::fs::remove_file(s.path).unwrap();
+ }
+ 
++#[test]
++fn raw_reflections_switch_live_whatever_the_launcher_armed() {
++    if !isolated(&[("LARP_RR_RAW", "1")]) { return }
++    let mut s = open_menu();
++    s.path = std::env::temp_dir().join(format!("larp-raw-menu-{}.ini", std::process::id()));
++    let contents = "[picture]\nrr_raw = off\n; keep\n";
++    std::fs::write(&s.path, contents).unwrap();
++    s.file = file::File::parse(contents);
++    s.opts = crate::settings::options(&s.path, &s.file);
++    let i = s.opts.iter().position(|o| o.def.target == OptionTarget::RawReflections).unwrap();
++
++    assert_eq!(s.opts[i].when(false), When::Now);
++    assert_eq!(s.opts[i].written(), Some(0.0), "LARP_RR_RAW does not pin the row");
++    for (pick, text, on) in [(Some(1), "on", true), (Some(0), "off", false), (None, "default", true)] {
++        change(&mut s, i, pick);
++        assert_eq!(larp_gpu::rrraw::live_asked(), on, "{text}");
++        assert_eq!(std::fs::read_to_string(&s.path).unwrap(), contents.replace("off", text));
++    }
++    // A run that did not arm keeps the choice as it is.
++    assert!(!crate::beer::armed());
++    s.menu.open = false;
++    s.menu.held = 0;
++    assert!(!poll(&mut s, crate::settings::RAW_REFLECTIONS, true, &[]));
++    assert!(larp_gpu::rrraw::live_asked());
++    assert_eq!(std::fs::read_to_string(&s.path).unwrap(), contents.replace("off", "default"));
++    std::fs::remove_file(s.path).unwrap();
++}
++
+ #[test]
+ fn frame_pacing_switches_live_and_reset_turns_it_back_on() {
+     if !isolated(&[]) { return }
